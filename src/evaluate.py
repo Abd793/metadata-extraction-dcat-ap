@@ -86,13 +86,27 @@ def item_sets_from_file(path: Path) -> dict[str, set[str]]:
     for item in extract_metadata_items(load_json(path)):
         if not isinstance(item, dict):
             continue
+        # Normalized Schema-Guided outputs carry a status. Open-Schema
+        # outputs may not, so treat an absent status as a real extracted item.
+        status = item.get("status", "present")
+        if not isinstance(status, str) or status.strip().casefold() != "present":
+            continue
 
         field = normalize_text(item.get("field", ""))
-        value = normalize_text(item.get("normalized_value") or item.get("value", ""))
+
+        raw_value = item.get("normalized_value")
+        if raw_value is None:
+            raw_value = item.get("value")
+
+        # Avoid converting None into the literal string "None".
+        value = normalize_text(raw_value) if raw_value is not None else ""
+
         if field:
             fields.add(field)
+
         if value:
             values.add(value)
+
         if field and value:
             field_value_pairs.add(f"{field}\t{value}")
 
