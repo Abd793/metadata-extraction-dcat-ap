@@ -1012,5 +1012,116 @@ def test_guided_schema_lists_property_uris_and_repeatability_rules():
         "dcterms:license",
     ):
         assert uri in schema
-    assert "Keyword, Related Resource, and Documentation" in schema
-    assert "at most one unique Access URL and one unique License" in schema
+    assert "Keyword, Landing Page, Related Resource, and Documentation" in schema
+    assert "at most one unique License" in schema
+
+
+NOTES_README = """# Dataset
+A described dataset.
+
+## Data
+Get it at https://example.org/a.csv or https://mirror.example.org/a.csv.
+
+## License
+Released under the Creative Commons Attribution 4.0 International License.
+"""
+
+
+def normalize_one(**overrides):
+    item = {
+        "subject": "dataset",
+        "field": "Description",
+        "value": "A described dataset.",
+        "evidence": "A described dataset.",
+        "evidence_location": "Line 2",
+        "confidence": "high",
+        "status": "present",
+        "reason": "Test item.",
+    }
+    item.update(overrides)
+    return normalize_extraction_result({"metadata": [item]}, "README.md", NOTES_README)
+
+
+def present_items(result):
+    return [item for item in result["metadata"] if item["status"] == "present"]
+
+
+def test_line_location_with_section_note_is_parsed():
+    for text, reference in (
+        ("line 43 (## Data)", "Lines 43"),
+        ("line 90; Architecture", "Lines 90"),
+        ("lines 105-107 under section Training", "Lines 105-107"),
+        ("44-60 (Running the code)", "Lines 44-60"),
+        ("lines 1-2, 4 (## Data)", "Lines 1-2, 4"),
+    ):
+        assert normalize_evidence_location(text) == {"type": "line", "reference": reference}
+
+
+def test_numbered_section_title_is_not_a_line_reference():
+    for text in ("2. Installation", "3 Results"):
+        assert normalize_evidence_location(text) == {"type": "section", "reference": text}
+
+
+def test_location_is_inferred_when_stated_location_is_wrong():
+    for location in ("Line 7", "## Nope", "Dataset section (line 2)", "L2"):
+        result = normalize_one(evidence_location=location)
+        assert result["rejected_items"] == []
+        assert present_items(result)[0]["evidence_location"] == {
+            "type": "line", "reference": "Line 2",
+        }
+
+
+def test_evidence_missing_from_readme_is_still_rejected():
+    result = normalize_one(evidence="Not in the README.")
+    assert present_items(result) == []
+    assert len(result["rejected_items"]) == 1
+
+
+def test_multiple_access_urls_and_landing_pages_are_kept():
+    evidence = "Get it at https://example.org/a.csv or https://mirror.example.org/a.csv."
+    for subject, field in (("distribution:1", "Access URL"), ("dataset", "Landing Page")):
+        result = normalize_extraction_result(
+            {"metadata": [
+                {"subject": subject, "field": field, "value": url, "evidence": evidence,
+                 "evidence_location": "Line 5", "status": "present"}
+                for url in ("https://example.org/a.csv", "https://mirror.example.org/a.csv")
+            ]},
+            "README.md",
+            NOTES_README,
+        )
+        assert result["rejected_items"] == []
+        assert len(present_items(result)) == 2
+
+
+def test_license_must_be_named_in_evidence():
+    license_line = "Released under the Creative Commons Attribution 4.0 International License."
+    for value, evidence, accepted in (
+        ("CC BY 4.0", license_line, True),
+        ("CC-BY-4.0", license_line, True),
+        ("Creative Commons Attribution 4.0 International License", license_line, True),
+        ("CC BY-NC 4.0", license_line, False),
+        ("GPL-3.0", license_line, False),
+        ("MIT", "A described dataset.", False),
+    ):
+        result = normalize_one(subject="distribution:1", field="License",
+                               value=value, evidence=evidence, evidence_location="unknown")
+        assert bool(present_items(result)) is accepted, value
+
+
+def test_mislabelled_class_or_uri_does_not_discard_item():
+    result = normalize_one(resource_class="Dataset",
+                           property_URI="http://purl.org/dc/terms/description")
+    assert result["rejected_items"] == []
+    item = present_items(result)[0]
+    assert item["resource_class"] == "dcat:Dataset"
+    assert item["property_URI"] == "dcterms:description"
+
+
+def test_related_resource_uri_is_expanded_or_defaulted():
+    for raw, expected in (
+        ("http://purl.org/dc/terms/references", "dcterms:references"),
+        ("dct:isReferencedBy", "dcterms:isReferencedBy"),
+        ("schema:citation", "dcterms:relation"),
+    ):
+        result = normalize_one(field="Related Resource", property_URI=raw)
+        assert present_items(result)[0]["property_URI"] == expected

@@ -37,21 +37,40 @@ CONFIDENCE_LEVELS = {"high", "medium", "low"}
 STATUSES = {"present", "missing", "unclear", "not_applicable"}
 LLM_STATUSES = {"present", "unclear", "not_applicable"}
 EVIDENCE_LOCATION_TYPES = {"line", "section"}
-REPEATABLE_DATASET_FIELDS = {"Keyword", "Related Resource", "Documentation"}
+# DCAT-AP 3.0 allows several landing pages and access URLs, but only one
+# publisher per Dataset and one licence per Distribution.
+REPEATABLE_DATASET_FIELDS = {"Keyword", "Landing Page", "Related Resource", "Documentation"}
+REPEATABLE_DISTRIBUTION_FIELDS = {"Access URL"}
 SUBJECT_DATASET = "dataset"
 _SUBJECT_DISTRIBUTION_RE = re.compile(r"^distribution:(\d+)$", re.IGNORECASE)
 _ATX_HEADING_RE = re.compile(
     r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$"
 )
 _SETEXT_UNDERLINE_RE = re.compile(r"^\s*(=+|-+)\s*$")
-_LINE_REFERENCE_RE = re.compile(
-    r"\bLines?\s+(\d+)(?:\s*[-–]\s*(\d+))?",
-    re.IGNORECASE
-)
 _LINE_RANGE_RE = re.compile(
     r"(\d+)\s*(?:[-–]\s*(\d+))?"
 )
+# A section note may follow the numbers: "line 43 (## Data)", "90; Architecture".
+_LINE_NOTE_RE = re.compile(
+    r"(\d+(?:\s*[-–]\s*\d+)?)\s*[;(|:].*", re.DOTALL
+)
+_PREFIXED_LINE_NOTE_RE = re.compile(
+    r"(\d+(?:\s*[-–]\s*\d+)?)(?:\s*[;(|:]|\s).*", re.DOTALL
+)
 
+# Spelled-out license names and their usual short forms.
+_LICENSE_ALIASES = [
+    (r"creative\s*commons", "cc"),
+    (r"\battribution\b", "by"),
+    (r"\bnon[\s-]?commercial\b", "nc"),
+    (r"\bshare[\s-]?alike\b", "sa"),
+    (r"\bno[\s-]?deriv(?:ative)?s?\b", "nd"),
+    (r"\b(?:gnu\s+)?affero\s+general\s+public\b", "agpl"),
+    (r"\b(?:gnu\s+)?lesser\s+general\s+public\b", "lgpl"),
+    (r"\b(?:gnu\s+)?general\s+public\b", "gpl"),
+    (r"(?<=gpl)v(?=\d)", ""),
+]
+_LICENSE_FILLER = {"the", "a", "an", "license", "licence", "licensed", "version", "v", "gnu", "international"}
 
 
 def is_empty_value(value: Any) -> bool:
@@ -164,17 +183,21 @@ def create_metadata_item(
     }
 
 def parse_line_ranges(text: str) -> list[tuple[int, int]]:
-    """Parse line references such as 'Lines 1-2, 4' or bare '9-11'."""
+    """Parse line references such as 'Lines 1-2, 4', '9-11' or 'line 43 (## Data)'."""
     if not isinstance(text, str):
         return []
 
     candidate = text.strip()
-    candidate = re.sub(r"^lines?\s+", "", candidate, flags=re.IGNORECASE).strip()
+    candidate, prefixed = re.subn(r"^lines?\s+", "", candidate, flags=re.IGNORECASE)
+    note_re = _PREFIXED_LINE_NOTE_RE if prefixed else _LINE_NOTE_RE
 
     ranges: list[tuple[int, int]] = []
     for part in candidate.split(","):
         part = part.strip()
         match = _LINE_RANGE_RE.fullmatch(part)
+        note = None if match else note_re.fullmatch(part)
+        if note:
+            match = _LINE_RANGE_RE.fullmatch(note.group(1))
         if not match:
             # A trailing section title may follow the line ranges.
             break
@@ -184,6 +207,8 @@ def parse_line_ranges(text: str) -> list[tuple[int, int]]:
         if start < 1 or end < start:
             return []
         ranges.append((start, end))
+        if note:
+            break
 
     return ranges
 
@@ -351,6 +376,20 @@ def _markdown_headings(readme_text: str) -> list[tuple[int, int, str]]:
     return headings
 
 
+def _resolve_evidence_location(
+    raw_location: Any,
+    evidence: Any,
+    source_text: str,
+) -> dict[str, str] | None:
+    """Use the stated location if it holds the evidence, else infer the lines."""
+    location = normalize_evidence_location(raw_location)
+    if not isinstance(evidence, str) or not evidence.strip():
+        return location
+    if location and not _validate_evidence_location(evidence, location, source_text):
+        return location
+    return infer_evidence_location(evidence, source_text) or location
+
+
 def extract_section(readme_text: str, section_name: str) -> str | None:
     if not isinstance(readme_text, str):
         raise TypeError("readme_text must be a string.")
@@ -433,6 +472,22 @@ def _validate_evidence_location(
     return []
 
 
+def _license_tokens(text: str) -> set[str]:
+    """Split a license name into comparable tokens ('CC-BY-4.0' -> cc, by, 4)."""
+    text = text.casefold()
+    for pattern, short in _LICENSE_ALIASES:
+        text = re.sub(pattern, f" {short} ", text)
+    text = re.sub(r"(\d)\.0\b", r"\1", text)
+    return set(re.findall(r"[^\W\d_]+|\d+", text)) - _LICENSE_FILLER
+
+
+def _license_in_evidence(value: str, evidence: str) -> bool:
+    if value.strip().casefold() in evidence.casefold():
+        return True
+    tokens = _license_tokens(value)
+    return bool(tokens) and tokens <= _license_tokens(evidence)
+
+
 def validate_metadata_item(item: dict[str, Any], readme_text: str) -> list[str]:
     """Validate a normalized item, including its subject and README evidence."""
     if not isinstance(item, dict):
@@ -501,6 +556,10 @@ def validate_metadata_item(item: dict[str, Any], readme_text: str) -> list[str]:
             errors.append(
                 f"The value of {field} must appear explicitly in the evidence."
             )
+        if field == "License" and isinstance(evidence, str) and not (
+            isinstance(value, str) and _license_in_evidence(value, evidence)
+        ):
+            errors.append("The License must be named in the evidence.")
 
     elif status == "missing":
         if value is not None:
@@ -575,8 +634,8 @@ def build_guided_schema() -> str:
     lines.extend([
         "",
         "Dataset repetition rules:",
-        "Keyword, Related Resource, and Documentation may have multiple distinct values.",
-        "Title, Description, Publisher, and Landing Page must have at most one unique value.",
+        "Keyword, Landing Page, Related Resource, and Documentation may have multiple distinct values.",
+        "Title, Description, and Publisher must have at most one unique value.",
         "If the same value is supported by multiple locations, return it only once.",
         "For non-repeatable fields, do not return multiple different values.",
         "",
@@ -592,13 +651,26 @@ def build_guided_schema() -> str:
     lines.extend([
         "",
         "Distribution repetition rules:",
-        "For each Distribution, return at most one unique Access URL and one unique License.",
-        "Do not assign multiple conflicting values to the same Distribution field.",
+        "For each Distribution, return at most one unique License.",
+        "A Distribution may have multiple Access URLs only if they give access to the same Distribution.",
         "Different Distributions may have different Access URLs and licenses.",
         "Do not add a Distribution Title field.",
         "Do not create a Distribution merely because the README contains an arbitrary link.",
     ])
     return "\n".join(lines)
+
+
+def _normalize_property_uri(raw_uri: Any, definition: dict[str, Any]) -> str | None:
+    """Return the model's URI where it has a choice, else None for the canonical one.
+
+    The field name determines resource_class and, for most fields, property_URI,
+    so a different spelling of them must not discard an otherwise valid item.
+    """
+    allowed = definition["property_URI"]
+    if not isinstance(allowed, list) or not isinstance(raw_uri, str):
+        return None
+    uri = re.sub(r"^(?:https?://purl\.org/dc/terms/|dct:)", "dcterms:", raw_uri.strip())
+    return uri if uri in allowed else None
 
 
 def _normalize_raw_item(
@@ -609,12 +681,6 @@ def _normalize_raw_item(
         raise ValueError("Every raw metadata item must be a dictionary.")
     field = raw_item.get("field")
     definition = _get_field_definition(field)
-    raw_resource_class = raw_item.get("resource_class")
-    if raw_resource_class is not None and raw_resource_class != definition["resource_class"]:
-        raise ValueError(
-            f"Incorrect resource_class for {field}. "
-            f"Expected {definition['resource_class']}."
-        )
     subject = _validate_subject(raw_item.get("subject"), definition["resource_class"])
     # Normalize and validate status.
     raw_status = raw_item.get("status", "present")
@@ -647,20 +713,16 @@ def _normalize_raw_item(
         field=field,
         value=raw_item.get("value"),
         evidence=raw_item.get("evidence"),
-        evidence_location=(
-        normalize_evidence_location(
-            raw_item.get("evidence_location")
-        )
-        or infer_evidence_location(
+        evidence_location=_resolve_evidence_location(
+            raw_item.get("evidence_location"),
             raw_item.get("evidence"),
             source_text,
-        )
-    ),
+        ),
         confidence=confidence,
         reason=raw_item.get("reason", ""),
         status=status,
         subject=subject,
-        property_uri=raw_item.get("property_URI"),
+        property_uri=_normalize_property_uri(raw_item.get("property_URI"), definition),
     )
 
 
@@ -746,7 +808,7 @@ def normalize_extraction_result(
             continue
 
         # Non-repeatable fields may not contain conflicting present values.
-        repeatable = subject == SUBJECT_DATASET and field in REPEATABLE_DATASET_FIELDS
+        repeatable = field in REPEATABLE_DATASET_FIELDS | REPEATABLE_DISTRIBUTION_FIELDS
         if not repeatable and item["status"] == "present":
             conflict = any(
                 existing["subject"] == subject
@@ -912,7 +974,7 @@ def validate_result(
                 and isinstance(item.get("value"), str)
                 and item["value"].strip()
             }
-            if len(present_values) > 1:
+            if field not in REPEATABLE_DISTRIBUTION_FIELDS and len(present_values) > 1:
                 errors.append(
                     f"Conflicting values for Distribution field {field} "
                     f"in {subject}: {sorted(present_values)}."
